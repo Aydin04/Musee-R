@@ -1,0 +1,8 @@
+{
+  "name": "Muse-R",
+  "description": "Minimalist multi-agent AI workspace with built-in Gemini AI, isolated accounts, group collaboration, and .maam encrypted backup compatibility.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

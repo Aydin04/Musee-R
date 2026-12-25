@@ -258,6 +258,7 @@ data class ProxyPool(
     val regionSummary: String,
     val latencyMs: Int,
     val rotating: Boolean,
+    val endpoints: List<String> = emptyList(),
 )
 
 data class PromptTemplate(
@@ -287,20 +288,22 @@ data class ExternalAgent(
     val baseUrl: String,
     val modelId: String,
     val protocol: String,
+    val apiKey: String = "",
 )
 
 data class LocalBrainConfig(
-    val enabled: Boolean = true,
+    val enabled: Boolean = false,
     val providerLabel: String = "OpenAI-Compatible Local",
     val endpointUrl: String = "http://127.0.0.1:11434/v1",
     val autoSummarizeContext: Boolean = true,
 )
 
 data class CloudSyncConfig(
-    val webDavUrl: String = "https://dav.example.com/muse-r/",
-    val webDavUser: String = "muse-r-sync",
-    val autoSyncOnLaunch: Boolean = true,
-    val lastSyncedLabel: String = "Hari ini 14:20",
+    val webDavUrl: String = "",
+    val webDavUser: String = "",
+    val webDavPassword: String = "",
+    val autoSyncOnLaunch: Boolean = false,
+    val lastSyncedLabel: String = "Belum disinkronkan",
 )
 
 data class SettingsState(

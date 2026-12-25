@@ -165,15 +165,36 @@ object MaamBackupCodec {
             proxyPoolMap[id] = name
             val proxies = o.optJSONArray("proxies")
             val subNodes = o.optJSONArray("subscriptionNodes")
-            val nodeCount = ((proxies?.length() ?: 0) + (subNodes?.length() ?: 0)).coerceAtLeast(1)
+            val endpoints = mutableListOf<String>()
+            if (proxies != null) {
+                for (pIdx in 0 until proxies.length()) {
+                    val rawStr = proxies.optString(pIdx).trim()
+                    if (rawStr.isNotEmpty() && !rawStr.startsWith("{")) {
+                        endpoints += rawStr
+                    } else {
+                        val po = proxies.optJSONObject(pIdx)
+                        val url = po?.optString("url")?.ifBlank { po.optString("proxyUrl") }?.trim()
+                        if (!url.isNullOrEmpty()) endpoints += url
+                    }
+                }
+            }
+            if (subNodes != null) {
+                for (sIdx in 0 until subNodes.length()) {
+                    val so = subNodes.optJSONObject(sIdx)
+                    val url = so?.optString("url")?.ifBlank { so.optString("proxyUrl") }?.trim()
+                    if (!url.isNullOrEmpty()) endpoints += url
+                }
+            }
+            val nodeCount = endpoints.size
             proxyPools += ProxyPool(
                 id = id,
                 name = name,
                 nodeCount = nodeCount,
-                healthyCount = nodeCount,
+                healthyCount = 0,
                 regionSummary = o.optString("timezone").ifBlank { "Diimpor" },
-                latencyMs = 45,
+                latencyMs = -1,
                 rotating = o.optBoolean("dynamicRotating", false),
+                endpoints = endpoints.distinct(),
             )
         }
 
@@ -360,6 +381,7 @@ object MaamBackupCodec {
                 baseUrl = o.optString("baseUrl").ifBlank { o.optString("command") },
                 modelId = o.optString("model").ifBlank { "default" },
                 protocol = o.optString("kind").ifBlank { "OpenAI API" },
+                apiKey = o.optString("apiKey", ""),
             )
         }
 
@@ -531,6 +553,7 @@ object MaamBackupCodec {
                     put("name", a.name)
                     put("baseUrl", a.baseUrl)
                     put("model", a.modelId)
+                    if (a.apiKey.isNotBlank()) put("apiKey", a.apiKey)
                     put("createdAtMs", nowMs)
                 },
             )
@@ -542,7 +565,7 @@ object MaamBackupCodec {
                 JSONObject().apply {
                     put("id", p.id)
                     put("name", p.name)
-                    put("proxies", JSONArray())
+                    put("proxies", JSONArray(p.endpoints))
                     put("timezone", p.regionSummary)
                     put("dynamicRotating", p.rotating)
                     put("updatedAtMs", nowMs)

@@ -58,8 +58,35 @@ class DiehaoViewModel(application: Application) : AndroidViewModel(application) 
     private val lastVerifyMs = ConcurrentHashMap<String, Long>()
     private var persistJob: Job? = null
 
-    private val _uiState = MutableStateFlow(localStore.loadState() ?: seedInitialState())
+    private val _uiState = MutableStateFlow(loadOrMigrateInitialState())
     val uiState: StateFlow<DiehaoUiState> = _uiState.asStateFlow()
+
+    private fun loadOrMigrateInitialState(): DiehaoUiState {
+        val loaded = localStore.loadState() ?: return emptyProductionState()
+        val legacySeedAccountIds = setOf("acc-1", "acc-2", "acc-3", "acc-4", "acc-5", "acc-6")
+        val legacySeedEmails = setOf(
+            "pro@muse.ai",
+            "studio@muse.ai",
+            "riset@muse.ai",
+            "backup@muse.ai",
+            "dev@hark.com",
+            "analyst@cue.im",
+        )
+        val isUntouchedLegacyPreview = loaded.accounts.isNotEmpty() &&
+            loaded.accounts.all { acc ->
+                acc.id in legacySeedAccountIds &&
+                    acc.emailHint in legacySeedEmails &&
+                    !acc.sessionVerified &&
+                    cookieVault.getCookieCount(acc.id) == 0
+            }
+        return if (isUntouchedLegacyPreview) {
+            val clean = emptyProductionState().copy(settings = loaded.settings)
+            localStore.saveState(clean)
+            clean
+        } else {
+            loaded
+        }
+    }
 
     init {
         viewModelScope.launch {
@@ -317,19 +344,9 @@ class DiehaoViewModel(application: Application) : AndroidViewModel(application) 
             existingIds.forEach { cookieVault.clearAccountCookies(it) }
         }
         _uiState.update { state ->
-            state.copy(
-                accounts = emptyList(),
-                groups = emptyList(),
-                museSpaces = emptyList(),
-                artifacts = emptyList(),
-                pendingApprovals = emptyList(),
-                approvalHistory = emptyList(),
-                selectedAccountIds = emptySet(),
-                multiSelectMode = false,
-                selectedPlatformFilter = "Semua",
-                selectedAccountGroup = "Semua",
-                activeScreen = ActiveScreen.Tabs,
-                snackbarMessage = "Data contoh dibersihkan. Siap tambah akun asli atau impor .maam!",
+            emptyProductionState().copy(
+                settings = state.settings,
+                snackbarMessage = "Semua data lokal & sesi dibersihkan.",
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -406,12 +423,33 @@ class DiehaoViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun resolveProxySpec(account: AiAccount, upstreamProxy: String): String? {
+    fun resolveProxyUrlForAccount(account: AiAccount): String? {
+        val state = _uiState.value
+        return resolveProxySpec(account, state.settings.upstreamProxyUrl, state.proxyPools)
+    }
+
+    private fun resolveProxySpec(
+        account: AiAccount,
+        upstreamProxy: String,
+        pools: List<ProxyPool> = _uiState.value.proxyPools,
+    ): String? {
         val direct = account.proxyLabel?.trim()
-        if (!direct.isNullOrEmpty() && (direct.startsWith("http://") || direct.startsWith("socks"))) {
-            return direct
+        if (!direct.isNullOrEmpty()) {
+            if (RealProtocolClient.isValidProxyUrl(direct)) {
+                return direct
+            }
+            val matchedPool = pools.find { it.name.equals(direct, ignoreCase = true) || it.id == direct }
+            val validPoolEndpoints = matchedPool?.endpoints?.filter { RealProtocolClient.isValidProxyUrl(it) }.orEmpty()
+            if (validPoolEndpoints.isNotEmpty()) {
+                return if (matchedPool?.rotating == true) {
+                    val idx = ((System.currentTimeMillis() / 1_000L) % validPoolEndpoints.size).toInt()
+                    validPoolEndpoints[idx]
+                } else {
+                    validPoolEndpoints.first()
+                }
+            }
         }
-        return upstreamProxy.trim().takeIf { it.startsWith("http://") || it.startsWith("socks") }
+        return upstreamProxy.trim().takeIf { RealProtocolClient.isValidProxyUrl(it) }
     }
 
     // ---- Search, Filters & Multi-Select ----
@@ -741,6 +779,7 @@ class DiehaoViewModel(application: Application) : AndroidViewModel(application) 
         groupTag: String = "Utama",
         timezone: String = "Auto",
         avatarUri: String? = null,
+        openImmediately: Boolean = true,
     ) {
         val cleanName = name.trim().ifEmpty { "${platform.displayName} #${_uiState.value.accounts.size + 1}" }
         val newAcc = AiAccount(
@@ -749,19 +788,22 @@ class DiehaoViewModel(application: Application) : AndroidViewModel(application) 
             platform = platform,
             entryUrl = platform.defaultUrl,
             quotaPercent = 100,
-            resetHint = "Reset 00:00",
+            resetHint = "Belum login",
             proxyLabel = proxyLabel?.trim()?.takeIf { it.isNotEmpty() },
             lightweightMode = false,
-            lastMessage = "Akun baru siap dipakai",
-            lastTime = "Baru saja",
+            lastMessage = "Ketuk untuk masuk ke ${platform.shortDomain}",
+            lastTime = "Baru",
             groupTag = groupTag.ifBlank { "Utama" },
             timezone = timezone.ifBlank { "Auto" },
+            cookieSummary = "Belum masuk · Login di WebView",
             avatarUri = avatarUri,
+            sessionVerified = false,
         )
         _uiState.update {
             it.copy(
                 accounts = listOf(newAcc) + it.accounts,
-                snackbarMessage = "Akun $cleanName berhasil ditambahkan",
+                activeScreen = if (openImmediately) ActiveScreen.AccountWeb(accountId = newAcc.id) else it.activeScreen,
+                snackbarMessage = "Akun $cleanName dibuat — silakan login di WebView",
             )
         }
     }
@@ -1291,7 +1333,8 @@ class DiehaoViewModel(application: Application) : AndroidViewModel(application) 
                     agent = ext,
                     systemPrompt = systemPrompt,
                     userPrompt = finalContent,
-                    proxySpec = snapshot.settings.upstreamProxyUrl.takeIf { it.isNotBlank() },
+                    apiKey = ext.apiKey.takeIf { it.isNotBlank() },
+                    proxySpec = snapshot.settings.upstreamProxyUrl.takeIf { RealProtocolClient.isValidProxyUrl(it) },
                 )
                 if (reply is LiveChatReply.Success) {
                     anyLiveExternalReply = true
@@ -1454,15 +1497,20 @@ class DiehaoViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(customSites = it.customSites.filterNot { s -> s.id == siteId }, snackbarMessage = "Situs kustom dihapus") }
     }
 
-    fun addExternalAgent(name: String, baseUrl: String, modelId: String, protocol: String) {
+    fun addExternalAgent(name: String, baseUrl: String, modelId: String, protocol: String, apiKey: String = "") {
         val cleanName = name.trim()
-        if (cleanName.isEmpty() || baseUrl.isBlank()) return
+        val cleanUrl = baseUrl.trim()
+        if (cleanName.isEmpty() || !RealProtocolClient.isAllowedHttpUrl(cleanUrl)) {
+            showMessage("URL agen eksternal wajib diawali http:// atau https://")
+            return
+        }
         val agent = ExternalAgent(
             id = "ext-${UUID.randomUUID().toString().take(6)}",
             name = cleanName,
-            baseUrl = baseUrl.trim(),
+            baseUrl = cleanUrl,
             modelId = modelId.trim().ifEmpty { "gpt-4o-mini" },
             protocol = protocol.ifBlank { "OpenAI API" },
+            apiKey = apiKey.trim(),
         )
         _uiState.update { it.copy(externalAgents = listOf(agent) + it.externalAgents, snackbarMessage = "Agen \"$cleanName\" ditambahkan") }
     }
@@ -1471,26 +1519,69 @@ class DiehaoViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(externalAgents = it.externalAgents.filterNot { a -> a.id == agentId }, snackbarMessage = "Agen eksternal dihapus") }
     }
 
+    fun testExternalAgentConnection(agentId: String) {
+        val snapshot = _uiState.value
+        val agent = snapshot.externalAgents.find { it.id == agentId } ?: return
+        showMessage("Menguji koneksi nyata ke ${agent.name}...")
+        viewModelScope.launch {
+            val proxySpec = snapshot.settings.upstreamProxyUrl.takeIf { RealProtocolClient.isValidProxyUrl(it) }
+            val probe = RealProtocolClient.testOpenAiEndpoint(
+                baseUrl = agent.baseUrl,
+                apiKey = agent.apiKey.takeIf { it.isNotBlank() },
+                proxySpec = proxySpec,
+            )
+            showMessage("${agent.name}: ${probe.detail}")
+        }
+    }
+
     fun updateLocalBrain(transform: (LocalBrainConfig) -> LocalBrainConfig) {
         _uiState.update { it.copy(localBrain = transform(it.localBrain)) }
     }
 
-    // ---- Proxy Pools & Cloud Sync ----
+    fun testLocalBrainConnection() {
+        val snapshot = _uiState.value
+        val url = snapshot.localBrain.endpointUrl.trim()
+        showMessage("Menguji endpoint Local Brain ($url)...")
+        viewModelScope.launch {
+            val proxySpec = snapshot.settings.upstreamProxyUrl.takeIf { RealProtocolClient.isValidProxyUrl(it) }
+            val probe = RealProtocolClient.testOpenAiEndpoint(baseUrl = url, proxySpec = proxySpec)
+            showMessage("Local Brain: ${probe.detail}")
+        }
+    }
 
-    fun addProxyPool(name: String, region: String, nodeCount: Int, rotating: Boolean) {
+    // ---- Real Proxy Pools & WebDAV Cloud Sync ----
+
+    fun addProxyPool(name: String, region: String, rawEndpoints: String, rotating: Boolean) {
         val cleanName = name.trim()
         if (cleanName.isEmpty()) return
-        val count = nodeCount.coerceIn(1, 64)
+        val parsedEndpoints = rawEndpoints
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .toList()
+        val validEndpoints = parsedEndpoints.filter { RealProtocolClient.isValidProxyUrl(it) }
+        if (validEndpoints.isEmpty()) {
+            showMessage("Masukkan minimal 1 URL proxy valid (contoh: http://1.2.3.4:8080 atau socks5://127.0.0.1:1080)")
+            return
+        }
         val pool = ProxyPool(
             id = "pool-${UUID.randomUUID().toString().take(6)}",
             name = cleanName,
-            nodeCount = count,
-            healthyCount = count,
-            regionSummary = region.trim().ifEmpty { "Singapura" },
-            latencyMs = 42,
+            nodeCount = validEndpoints.size,
+            healthyCount = 0,
+            regionSummary = region.trim().ifEmpty { "Custom" },
+            latencyMs = -1,
             rotating = rotating,
+            endpoints = validEndpoints,
         )
-        _uiState.update { it.copy(proxyPools = listOf(pool) + it.proxyPools, snackbarMessage = "Proxy Pool \"$cleanName\" dibuat") }
+        _uiState.update {
+            it.copy(
+                proxyPools = listOf(pool) + it.proxyPools,
+                snackbarMessage = "Proxy Pool \"$cleanName\" (${validEndpoints.size} node) disimpan — menguji koneksi...",
+            )
+        }
+        testProxyPoolLatency(pool.id)
     }
 
     fun deleteProxyPool(poolId: String) {
@@ -1498,27 +1589,194 @@ class DiehaoViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun testProxyPoolLatency(poolId: String) {
-        _uiState.update { state ->
-            val updated = state.proxyPools.map { pool ->
-                if (pool.id != poolId) pool else {
-                    val nextLatency = (pool.latencyMs - 7).coerceAtLeast(18) + (pool.nodeCount % 11)
-                    pool.copy(latencyMs = nextLatency, healthyCount = pool.nodeCount)
-                }
+        val target = _uiState.value.proxyPools.find { it.id == poolId } ?: return
+        showMessage("Menguji koneksi TCP asli ke ${target.endpoints.size} server di ${target.name}...")
+        viewModelScope.launch {
+            val res = RealProtocolClient.testProxyPool(target)
+            _uiState.update { state ->
+                state.copy(
+                    proxyPools = state.proxyPools.map { pool ->
+                        if (pool.id != poolId) pool else pool.copy(
+                            nodeCount = res.totalCount,
+                            healthyCount = res.healthyCount,
+                            latencyMs = res.averageLatencyMs,
+                        )
+                    },
+                    snackbarMessage = res.summary,
+                )
             }
-            val target = updated.find { it.id == poolId }
-            state.copy(
-                proxyPools = updated,
-                snackbarMessage = if (target != null) {
-                    "Uji latensi ${target.name}: ${target.latencyMs}ms (${target.healthyCount}/${target.nodeCount} sehat)"
-                } else {
-                    "Uji latensi selesai"
-                },
-            )
+        }
+    }
+
+    fun testUpstreamProxy() {
+        val raw = _uiState.value.settings.upstreamProxyUrl.trim()
+        if (raw.isEmpty()) {
+            showMessage("Isi alamat proxy upstream terlebih dahulu (contoh: socks5://127.0.0.1:7890).")
+            return
+        }
+        showMessage("Menguji koneksi TCP ke proxy upstream...")
+        viewModelScope.launch {
+            val res = RealProtocolClient.testProxyEndpoint(raw)
+            showMessage("Proxy Upstream: ${res.detail}")
         }
     }
 
     fun updateCloudSync(transform: (CloudSyncConfig) -> CloudSyncConfig) {
         _uiState.update { it.copy(cloudSync = transform(it.cloudSync)) }
+    }
+
+    fun testWebDavConnection() {
+        val snap = _uiState.value
+        val cfg = snap.cloudSync
+        showMessage("Menguji koneksi HTTP ke WebDAV...")
+        viewModelScope.launch {
+            val proxySpec = snap.settings.upstreamProxyUrl.takeIf { RealProtocolClient.isValidProxyUrl(it) }
+            val probe = RealProtocolClient.testWebDavConnection(cfg.webDavUrl, cfg.webDavUser, cfg.webDavPassword, proxySpec)
+            showMessage(probe.detail)
+        }
+    }
+
+    fun uploadBackupToWebDav(passphrase: String, onDone: () -> Unit = {}) {
+        val snap = _uiState.value
+        val cfg = snap.cloudSync
+        if (passphrase.trim().length < 4) {
+            showMessage("Isi sandi enkripsi backup (.maam) minimal 4 karakter sebelum unggah ke WebDAV.")
+            onDone()
+            return
+        }
+        showMessage("Mengenkripsi & mengunggah backup ke WebDAV...")
+        viewModelScope.launch {
+            val exported = withContext(Dispatchers.Default) {
+                MaamBackupCodec.exportEncrypted(
+                    state = snap,
+                    passphrase = passphrase,
+                    cookieProvider = { acc -> cookieVault.getEntriesForExport(acc.id, acc.platform) },
+                )
+            }
+            exported.onSuccess { encryptedJson ->
+                val proxySpec = snap.settings.upstreamProxyUrl.takeIf { RealProtocolClient.isValidProxyUrl(it) }
+                val putRes = RealProtocolClient.uploadWebDavBackup(
+                    baseUrl = cfg.webDavUrl,
+                    user = cfg.webDavUser,
+                    password = cfg.webDavPassword,
+                    encryptedPayload = encryptedJson,
+                    proxySpec = proxySpec,
+                )
+                putRes.onSuccess { code ->
+                    _uiState.update {
+                        it.copy(
+                            cloudSync = it.cloudSync.copy(lastSyncedLabel = "Unggah sukses (HTTP $code)"),
+                            snackbarMessage = "Backup terenkripsi .maam berhasil diunggah ke WebDAV (HTTP $code).",
+                        )
+                    }
+                }.onFailure { err ->
+                    showMessage(err.message ?: "Gagal unggah ke WebDAV")
+                }
+            }.onFailure { err ->
+                showMessage(err.message ?: "Gagal mengenkripsi backup .maam")
+            }
+            onDone()
+        }
+    }
+
+    fun downloadBackupFromWebDav(passphrase: String, onDone: () -> Unit = {}) {
+        val snap = _uiState.value
+        val cfg = snap.cloudSync
+        if (passphrase.trim().length < 4) {
+            showMessage("Isi sandi enkripsi backup (.maam) minimal 4 karakter untuk mendekripsi berkas WebDAV.")
+            onDone()
+            return
+        }
+        showMessage("Mengunduh backup dari WebDAV...")
+        viewModelScope.launch {
+            val proxySpec = snap.settings.upstreamProxyUrl.takeIf { RealProtocolClient.isValidProxyUrl(it) }
+            val getRes = RealProtocolClient.downloadWebDavBackup(
+                baseUrl = cfg.webDavUrl,
+                user = cfg.webDavUser,
+                password = cfg.webDavPassword,
+                proxySpec = proxySpec,
+            )
+            getRes.onSuccess { rawBody ->
+                importMaamBackup(rawBody, passphrase) { impRes ->
+                    if (impRes.isSuccess) {
+                        _uiState.update {
+                            it.copy(cloudSync = it.cloudSync.copy(lastSyncedLabel = "Pulih dari WebDAV"))
+                        }
+                    }
+                    onDone()
+                }
+            }.onFailure { err ->
+                showMessage(err.message ?: "Gagal mengunduh dari WebDAV")
+                onDone()
+            }
+        }
+    }
+
+    fun runRealBroadcast(prompt: String, onResult: (String) -> Unit = {}) {
+        val cleanPrompt = prompt.trim()
+        if (cleanPrompt.isEmpty()) return
+        val snap = _uiState.value
+        val targets = buildList {
+            addAll(snap.externalAgents)
+            if (snap.localBrain.enabled && RealProtocolClient.isAllowedHttpUrl(snap.localBrain.endpointUrl)) {
+                add(
+                    ExternalAgent(
+                        id = "local-brain",
+                        name = snap.localBrain.providerLabel.ifBlank { "Local Brain" },
+                        baseUrl = snap.localBrain.endpointUrl,
+                        modelId = "default",
+                        protocol = "OpenAI API",
+                    ),
+                )
+            }
+        }
+        if (targets.isEmpty()) {
+            val msg = "Belum ada Agen API / Local Brain aktif untuk broadcast HTTP. Tambahkan di Saya → AI Tools → Agen API / Local Brain."
+            showMessage(msg)
+            onResult(msg)
+            return
+        }
+        showMessage("Mengirim broadcast HTTP asli ke ${targets.size} agen...")
+        viewModelScope.launch {
+            val proxySpec = snap.settings.upstreamProxyUrl.takeIf { RealProtocolClient.isValidProxyUrl(it) }
+            val responses = mutableListOf<String>()
+            var okCount = 0
+            for (agent in targets) {
+                when (val reply = RealProtocolClient.sendOpenAiCompatibleChat(
+                    agent = agent,
+                    systemPrompt = "",
+                    userPrompt = cleanPrompt,
+                    apiKey = agent.apiKey.takeIf { it.isNotBlank() },
+                    proxySpec = proxySpec,
+                )) {
+                    is LiveChatReply.Success -> {
+                        okCount++
+                        responses += "## ${agent.name} (${reply.modelLabel})\n${reply.text}"
+                    }
+                    is LiveChatReply.NeedsTakeOver -> responses += "## ${agent.name}\n[Take Over]: ${reply.reason}"
+                    is LiveChatReply.Error -> responses += "## ${agent.name}\n[Error]: ${reply.reason}"
+                }
+            }
+            val combined = responses.joinToString("\n\n---\n\n")
+            if (okCount > 0) {
+                addArtifact(
+                    title = "Broadcast: ${cleanPrompt.take(28)}",
+                    fileName = "broadcast_${System.currentTimeMillis() % 10000}.md",
+                    type = ArtifactType.DOCUMENT,
+                    source = ArtifactSource.BOT,
+                    senderName = "Broadcast ($okCount/${targets.size})",
+                    groupName = "Broadcast",
+                    content = "# Prompt\n$cleanPrompt\n\n$combined",
+                )
+            }
+            val summary = if (okCount > 0) {
+                "Broadcast selesai: $okCount/${targets.size} agen membalas (disimpan ke tab Artifacts)."
+            } else {
+                "Broadcast gagal: 0/${targets.size} agen merespons.\n$combined"
+            }
+            showMessage(summary)
+            onResult(combined.ifBlank { summary })
+        }
     }
 
     // ---- Settings & Theme ----
@@ -1549,394 +1807,20 @@ class DiehaoViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
-    private fun seedInitialState(): DiehaoUiState {
-        // Seed linked accounts (Muse-focused + Hark & Cue so unlinked providers auto-hide cleanly!)
-        val accounts = listOf(
-            AiAccount(
-                id = "acc-1",
-                name = "Muse Pro",
-                platform = AiPlatform.MUSE,
-                entryUrl = "https://muse.ai/",
-                quotaPercent = 100,
-                resetHint = "Reset 00:00",
-                proxyLabel = "SG-Pool",
-                lightweightMode = false,
-                pinned = true,
-                unreadCount = 2,
-                lastMessage = "Space UI Kit & komponen interaktif siap dibuka.",
-                lastTime = "14:22",
-                groupTag = "Kerja",
-                timezone = "Asia/Singapore",
-                emailHint = "pro@muse.ai",
-            ),
-            AiAccount(
-                id = "acc-2",
-                name = "Muse Studio",
-                platform = AiPlatform.MUSE,
-                entryUrl = "https://muse.ai/",
-                quotaPercent = 82,
-                resetHint = "Reset 06:00",
-                proxyLabel = "JP-Node",
-                lightweightMode = false,
-                pinned = true,
-                unreadCount = 0,
-                lastMessage = "Render storyboard dan layout landing page selesai.",
-                lastTime = "13:10",
-                groupTag = "Kerja",
-                timezone = "Asia/Tokyo",
-                emailHint = "studio@muse.ai",
-            ),
-            AiAccount(
-                id = "acc-3",
-                name = "Muse Riset",
-                platform = AiPlatform.MUSE,
-                entryUrl = "https://muse.ai/",
-                quotaPercent = 64,
-                resetHint = "Reset 18:00",
-                proxyLabel = null,
-                lightweightMode = false,
-                unreadCount = 1,
-                lastMessage = "Draft eksperimen Space visual siap diuji.",
-                lastTime = "11:45",
-                groupTag = "Riset",
-                emailHint = "riset@muse.ai",
-            ),
-            AiAccount(
-                id = "acc-4",
-                name = "Muse Cadangan",
-                platform = AiPlatform.MUSE,
-                entryUrl = "https://muse.ai/",
-                quotaPercent = 24,
-                resetHint = "Kuota rendah",
-                proxyLabel = "US-West",
-                lightweightMode = false,
-                unreadCount = 0,
-                lastMessage = "Sesi aktif siap digunakan.",
-                lastTime = "Kemarin",
-                groupTag = "Utama",
-                emailHint = "backup@muse.ai",
-            ),
-            AiAccount(
-                id = "acc-5",
-                name = "Hark Dev",
-                platform = AiPlatform.HARK,
-                entryUrl = "https://app.hark.com/",
-                quotaPercent = 90,
-                resetHint = "Reset 07:00",
-                proxyLabel = "JP-Node",
-                lightweightMode = false,
-                unreadCount = 0,
-                lastMessage = "Audit enkripsi Keystore selesai.",
-                lastTime = "10:15",
-                groupTag = "Kerja",
-                emailHint = "dev@hark.com",
-            ),
-            AiAccount(
-                id = "acc-6",
-                name = "Cue Analyst",
-                platform = AiPlatform.CUE,
-                entryUrl = "https://cue.im/",
-                quotaPercent = 48,
-                resetHint = "Reset 12:00",
-                proxyLabel = null,
-                lightweightMode = false,
-                unreadCount = 0,
-                lastMessage = "Ringkasan riset pasar terlampir.",
-                lastTime = "Kemarin",
-                groupTag = "Riset",
-                emailHint = "analyst@cue.im",
-            ),
-        )
-
-        val museSpaces = listOf(
-            MuseSpaceItem(
-                id = "sp-1",
-                accountId = "acc-1",
-                title = "Muse-R Design System",
-                slug = "muse-r-design-system",
-                url = "https://muse.ai/spaces/muse-r-design-system",
-                kind = "TS",
-                updatedLabel = "Aktif · 10 mnt lalu",
-            ),
-            MuseSpaceItem(
-                id = "sp-2",
-                accountId = "acc-1",
-                title = "Interactive Landing Kit",
-                slug = "interactive-landing-kit",
-                url = "https://muse.ai/spaces/interactive-landing-kit",
-                kind = "Static",
-                updatedLabel = "Hari ini",
-            ),
-            MuseSpaceItem(
-                id = "sp-3",
-                accountId = "acc-2",
-                title = "Storyboard 9:16 Studio",
-                slug = "storyboard-916-studio",
-                url = "https://muse.ai/spaces/storyboard-916-studio",
-                kind = "TS",
-                updatedLabel = "Kemarin",
-            ),
-            MuseSpaceItem(
-                id = "sp-4",
-                accountId = "acc-3",
-                title = "Data Visualizer Prototype",
-                slug = "data-visualizer-proto",
-                url = "https://muse.ai/spaces/data-visualizer-proto",
-                kind = "Static",
-                updatedLabel = "2 hari lalu",
-            ),
-        )
-
-        val artifacts = listOf(
-            ArtifactItem(
-                id = "art-1",
-                title = "Skema Layout Grid Muse-R",
-                fileName = "muse_r_grid_spec.md",
-                type = ArtifactType.DOCUMENT,
-                source = ArtifactSource.BOT,
-                senderName = "Muse Pro",
-                groupName = "Tim Desain Muse-R",
-                content = "# Spesifikasi Grid Muse-R\n\n- Beranda: Grid 3 kolom dengan bingkai kuota mengelilingi kotak profil\n- Space: Grid per bot dengan badge jumlah Space\n- Artifacts: Tampilan folder dengan pratinjau kecil per bot & grup",
-                timeLabel = "14:18",
-            ),
-            ArtifactItem(
-                id = "art-2",
-                title = "Design Tokens Theme.kt",
-                fileName = "MuseThemeTokens.kt",
-                type = ArtifactType.CODE,
-                source = ArtifactSource.BOT,
-                senderName = "Muse Pro",
-                groupName = "Personal",
-                content = "object MuseTokens {\n  val Obsidian = Color(0xFF151A1E)\n  val Accent = Color(0xFF6366F1)\n  val RadiusFolder = 22.dp\n}",
-                timeLabel = "14:02",
-            ),
-            ArtifactItem(
-                id = "art-3",
-                title = "Storyboard 9:16 Shots",
-                fileName = "storyboard_shots.md",
-                type = ArtifactType.DOCUMENT,
-                source = ArtifactSource.BOT,
-                senderName = "Muse Studio",
-                groupName = "Personal",
-                content = "Scene 1: Logo R tampil minimalis di tengah layar gelap.\nScene 2: Transisi halus masuk ke halaman WebView Space.",
-                timeLabel = "13:55",
-            ),
-            ArtifactItem(
-                id = "art-4",
-                title = "Creative Workflow JSON",
-                fileName = "studio_pipeline.json",
-                type = ArtifactType.WORKFLOW,
-                source = ArtifactSource.BOT,
-                senderName = "Hark Dev",
-                groupName = "Tim Desain Muse-R",
-                content = "{\n  \"name\": \"Muse-R Pipeline\",\n  \"nodes\": [\n    {\"key\": \"n1\", \"kind\": \"text\", \"title\": \"Brief\"},\n    {\"key\": \"n2\", \"kind\": \"space\", \"title\": \"Build Space\"},\n    {\"key\": \"n3\", \"kind\": \"artifact\", \"title\": \"Simpan Artifact\"}\n  ]\n}",
-                timeLabel = "13:50",
-            ),
-            ArtifactItem(
-                id = "art-5",
-                title = "Ringkasan Riset Kompetitor",
-                fileName = "market_notes.md",
-                type = ArtifactType.DOCUMENT,
-                source = ArtifactSource.BOT,
-                senderName = "Cue Analyst",
-                groupName = "Brainstorming Produk",
-                content = "# Ringkasan UX\n\nMenyederhanakan navigasi menjadi folder visual membuat pengguna menemukan dokumen dan Space jauh lebih cepat.",
-                timeLabel = "12:40",
-            ),
-            ArtifactItem(
-                id = "art-6",
-                title = "Catatan Prompt Utama Saya",
-                fileName = "prompt_brief_saya.txt",
-                type = ArtifactType.CODE,
-                source = ArtifactSource.USER,
-                senderName = "Anda",
-                groupName = "Brainstorming Produk",
-                content = "Buat komponen ring kuota yang melingkari penuh kotak profil akun.\nJika kuota 100%, garis penuh mengelilingi seluruh tepi kotak.",
-                timeLabel = "12:05",
-            ),
-        )
-
-        val pendingApprovals = listOf(
-            PendingApproval(
-                id = "ap-1",
-                accountId = "acc-1",
-                accountName = "Muse Pro",
-                platform = AiPlatform.MUSE,
-                kind = ApprovalKind.APPROVAL,
-                title = "Izin Jalankan Tool Space Build",
-                detail = "Muse Pro meminta persetujuan menjalankan skrip build pada Space \"muse-r-design-system\".",
-                timeLabel = "2 mnt lalu",
-            ),
-            PendingApproval(
-                id = "ap-2",
-                accountId = "acc-2",
-                accountName = "Muse Studio",
-                platform = AiPlatform.MUSE,
-                kind = ApprovalKind.TAKEOVER,
-                title = "Perlu Take Over Sesi Web",
-                detail = "Halaman muse.ai meminta verifikasi cepat di browser sebelum melanjutkan pembuatan aset.",
-                timeLabel = "8 mnt lalu",
-            ),
-        )
-
-        val groups = listOf(
-            GroupChat(
-                id = "grp-1",
-                name = "Tim Desain Muse-R",
-                memberIds = listOf("acc-1", "acc-2", "acc-5", "acc-6"),
-                selectedTargetIds = emptyList(),
-                workflowMode = WorkflowMode.SEQUENTIAL,
-                commanderMemberId = "acc-1",
-                relayHops = 3,
-                commanderRounds = 2,
-                accentIndex = 1,
-                sharedContext = "Fokus: merapikan antarmuka Muse-R dengan grid 3 kolom di Beranda, grid 5 kolom berbingkai kuota di Kontak, dan ruang Artifacts.",
-                sharedSkills = listOf(
-                    SharedSkill("sk-1", "Desain Minimalis", "Utamakan ruang lega, tipografi bersih, dan navigasi tanpa tumpukan tombol.", true),
-                    SharedSkill("sk-2", "Output Siap Simpan", "Format hasil kode/dokumen rapi supaya mudah disimpan ke Artifacts.", true),
-                ),
-                sharedFilesCount = 3,
-                messages = listOf(
-                    GroupMessage(
-                        id = "m-1",
-                        senderName = "Anda",
-                        senderPlatform = null,
-                        roleBadge = null,
-                        content = "Ketuk foto grup di atas untuk atur mode gantian atau pemimpin, dan gunakan tombol @ di kiri atas kolom chat untuk tag bot.",
-                        timeLabel = "14:15",
-                    ),
-                    GroupMessage(
-                        id = "m-2",
-                        senderName = "Muse Pro",
-                        senderPlatform = AiPlatform.MUSE,
-                        roleBadge = "Pemimpin",
-                        content = "Siap! Spesifikasi layout grid sudah saya susun dan bisa langsung Anda simpan ke Artifacts dengan sekali ketuk ikon arsip di bawah pesan ini.",
-                        timeLabel = "14:16",
-                        pinnedToContext = true,
-                    ),
-                ),
-            ),
-            GroupChat(
-                id = "grp-2",
-                name = "Brainstorming Produk",
-                memberIds = listOf("acc-1", "acc-3", "acc-6"),
-                selectedTargetIds = emptyList(),
-                workflowMode = WorkflowMode.COMMANDER,
-                commanderMemberId = "acc-1",
-                accentIndex = 2,
-                sharedContext = "Prioritas rilis Muse-R: sinkronisasi Muse Spaces, Artifacts, dan backup .maam.",
-                sharedSkills = listOf(
-                    SharedSkill("sk-3", "Prioritas Mobile", "Utamakan kenyamanan pemakaian satu tangan di layar HP.", true),
-                ),
-                sharedFilesCount = 1,
-                messages = listOf(
-                    GroupMessage(
-                        id = "m-3",
-                        senderName = "Cue Analyst",
-                        senderPlatform = AiPlatform.CUE,
-                        roleBadge = "Riset",
-                        content = "Menyembunyikan provider yang belum punya akun membuat layar utama jauh lebih bersih dan fokus.",
-                        timeLabel = "10:30",
-                    ),
-                ),
-            ),
-            GroupChat(
-                id = "grp-3",
-                name = "HQ Operasi Muse-R",
-                memberIds = listOf("acc-1", "acc-2", "acc-3", "acc-4", "acc-5", "acc-6"),
-                subAgents = listOf(
-                    GroupSubAgent("sub-1", "Muse UI", AiPlatform.MUSE),
-                    GroupSubAgent("sub-2", "Muse Coder", AiPlatform.MUSE),
-                    GroupSubAgent("sub-3", "Muse QA", AiPlatform.MUSE),
-                    GroupSubAgent("sub-4", "Muse Data", AiPlatform.MUSE),
-                    GroupSubAgent("sub-5", "Muse Copy", AiPlatform.MUSE),
-                    GroupSubAgent("sub-6", "Muse Flow", AiPlatform.MUSE),
-                    GroupSubAgent("sub-7", "Hark Ops", AiPlatform.HARK),
-                    GroupSubAgent("sub-8", "Hark Sec", AiPlatform.HARK),
-                    GroupSubAgent("sub-9", "Hark Infra", AiPlatform.HARK),
-                    GroupSubAgent("sub-10", "Hark API", AiPlatform.HARK),
-                    GroupSubAgent("sub-11", "Cue Growth", AiPlatform.CUE),
-                    GroupSubAgent("sub-12", "Cue Docs", AiPlatform.CUE),
-                    GroupSubAgent("sub-13", "Cue UX", AiPlatform.CUE),
-                    GroupSubAgent("sub-14", "Cue Audit", AiPlatform.CUE),
-                    GroupSubAgent("sub-15", "Muse Motion", AiPlatform.MUSE),
-                    GroupSubAgent("sub-16", "Muse Space", AiPlatform.MUSE),
-                    GroupSubAgent("sub-17", "Hark Build", AiPlatform.HARK),
-                    GroupSubAgent("sub-18", "Cue Synth", AiPlatform.CUE),
-                ),
-                selectedTargetIds = emptyList(),
-                workflowMode = WorkflowMode.PARALLEL,
-                commanderMemberId = "acc-1",
-                accentIndex = 3,
-                sharedContext = "Kantor Mega Campus lintas tim: 24 agen bekerja rapi di zona meja, café, ruang istirahat, dan area main.",
-                sharedSkills = listOf(
-                    SharedSkill("sk-4", "Sinkron Lintas Tim", "Setiap agen melaporkan status build, riset, dan approval di ruang kerja utama.", true),
-                ),
-                sharedFilesCount = 4,
-                messages = listOf(
-                    GroupMessage(
-                        id = "m-4",
-                        senderName = "Hark Dev",
-                        senderPlatform = AiPlatform.HARK,
-                        roleBadge = "Paralel",
-                        content = "24 agen aktif rapi di Mega Campus HQ. Perbesar kantor 3D untuk cubit-zoom atau ubah jumlah tim.",
-                        timeLabel = "09:45",
-                    ),
-                ),
-            ),
-        )
-
-        val pools = listOf(
-            ProxyPool("pool-1", "SG-Pool", 8, 7, "Singapura", 32, rotating = false),
-            ProxyPool("pool-2", "JP-Node", 12, 11, "Tokyo / Osaka", 58, rotating = true),
-            ProxyPool("pool-3", "US-West", 6, 5, "Los Angeles", 142, rotating = false),
-        )
-
-        val templates = listOf(
-            PromptTemplate("tpl-1", "/sum", "Ringkas Poin Utama", "Ringkas pembahasan di atas menjadi maksimal 5 poin kunci yang langsung bisa dieksekusi."),
-            PromptTemplate("tpl-2", "/ux", "Audit UX Mobile", "Evaluasi kepadatan visual, hierarki tombol, dan kenyamanan layar HP."),
-            PromptTemplate("tpl-3", "/space", "Buat Ide Space", "Rancang struktur aplikasi web interaktif ringkas untuk Muse Space."),
-        )
-
-        val notes = listOf(
-            QuickNote("n-1", "Catatan Muse-R", "Grid 3 kolom di Beranda + Splash Screen WebView + Grid 5 kolom kuota di Kontak.", "Hari ini"),
-            QuickNote("n-2", "Backup .maam", "Kompatibel penuh PBKDF2-SHA256 + AES-256-GCM dari aplikasi asli.", "Kemarin"),
-        )
-
-        val customSites = listOf(
-            CustomSite("site-1", "Claude Web", "https://claude.ai/", "Container WebView terisolasi + proxy terpisah"),
-            CustomSite("site-2", "Perplexity", "https://www.perplexity.ai/", "Riset web cepat dengan cookie tersendiri"),
-        )
-
-        val externalAgents = listOf(
-            ExternalAgent("ext-1", "DeepSeek API", "https://api.deepseek.com/v1", "deepseek-chat", "OpenAI API"),
-            ExternalAgent("ext-2", "Local Ollama", "http://127.0.0.1:11434/v1", "qwen2.5-coder:14b", "Ollama / OpenAI"),
-        )
-
-        val approvalHistory = listOf(
-            ApprovalHistoryItem(
-                id = "hist-1",
-                accountName = "Muse Utama",
-                platform = AiPlatform.MUSE,
-                kind = ApprovalKind.APPROVAL,
-                title = "Sinkronisasi Space \"Muse-R Design System\"",
-                status = ApprovalStatus.APPROVED,
-                timeLabel = "Hari ini · 12:15",
-            ),
-        )
-
+    private fun emptyProductionState(): DiehaoUiState {
         return DiehaoUiState(
-            accounts = accounts,
-            groups = groups,
-            museSpaces = museSpaces,
-            artifacts = artifacts,
-            pendingApprovals = pendingApprovals,
-            approvalHistory = approvalHistory,
-            proxyPools = pools,
-            templates = templates,
-            notes = notes,
-            customSites = customSites,
-            externalAgents = externalAgents,
+            accounts = emptyList(),
+            groups = emptyList(),
+            museSpaces = emptyList(),
+            artifacts = emptyList(),
+            pendingApprovals = emptyList(),
+            approvalHistory = emptyList(),
+            proxyPools = emptyList(),
+            templates = emptyList(),
+            notes = emptyList(),
+            customSites = emptyList(),
+            externalAgents = emptyList(),
+            localBrain = LocalBrainConfig(enabled = false),
         )
     }
 }

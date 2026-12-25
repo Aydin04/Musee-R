@@ -128,7 +128,7 @@ fun AddAccountDialog(
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("Foto Profil Akun", style = MaterialTheme.typography.labelLarge)
                         Text(
-                            text = if (avatarUri != null) "Foto dipilih · ketuk untuk ganti" else "Opsional · tampil di grid Beranda & Kontak",
+                            text = if (avatarUri != null) "Foto dipilih · ketuk untuk ganti" else "Opsional · tampil di grid Beranda & Space",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -193,8 +193,8 @@ fun AddAccountDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(name, selectedPlatform, proxy, selectedGroup, timezone, avatarUri) }) {
-                Text("Simpan")
+            Button(onClick = { onConfirm(name, selectedPlatform, proxy, selectedGroup, timezone, avatarUri) }) {
+                Text("Simpan & Login")
             }
         },
         dismissButton = {

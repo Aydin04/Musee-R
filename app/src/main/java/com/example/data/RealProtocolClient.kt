@@ -1,9 +1,14 @@
 package com.example.data
 
+import android.util.Base64
 import com.example.model.AiAccount
 import com.example.model.AiPlatform
 import com.example.model.ExternalAgent
+import com.example.model.ProxyPool
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -13,6 +18,7 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.Socket
 import java.net.URI
 import java.net.URL
 import java.nio.charset.StandardCharsets
@@ -35,6 +41,27 @@ sealed interface LiveChatReply {
     data class NeedsTakeOver(val reason: String) : LiveChatReply
     data class Error(val reason: String) : LiveChatReply
 }
+
+data class ProxyNodeProbeResult(
+    val endpoint: String,
+    val reachable: Boolean,
+    val latencyMs: Int,
+    val detail: String,
+)
+
+data class ProxyPoolProbeResult(
+    val totalCount: Int,
+    val healthyCount: Int,
+    val averageLatencyMs: Int,
+    val summary: String,
+)
+
+data class EndpointProbeResult(
+    val ok: Boolean,
+    val latencyMs: Int,
+    val statusCode: Int?,
+    val detail: String,
+)
 
 /**
  * Direct HTTP Protocol Client mirroring the real provider endpoints from `src-tauri/src/`:
@@ -349,6 +376,211 @@ object RealProtocolClient {
         }
     }
 
+    // ---- REAL TCP PROXY & POOL PROBING ----
+
+    fun isValidProxyUrl(raw: String): Boolean {
+        val uri = runCatching { URI(raw.trim()) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val allowed = scheme == "http" || scheme == "https" || scheme == "socks4" || scheme == "socks5" || scheme == "socks"
+        return allowed && !uri.host.isNullOrBlank() && uri.port in 1..65535
+    }
+
+    suspend fun testProxyEndpoint(rawUrl: String, timeoutMs: Int = 5_000): ProxyNodeProbeResult = withContext(Dispatchers.IO) {
+        val clean = rawUrl.trim()
+        val uri = runCatching { URI(clean) }.getOrNull()
+        val host = uri?.host
+        val port = uri?.port ?: -1
+        if (uri == null || host.isNullOrBlank() || port !in 1..65535 || !isValidProxyUrl(clean)) {
+            return@withContext ProxyNodeProbeResult(
+                endpoint = clean,
+                reachable = false,
+                latencyMs = -1,
+                detail = "Format proxy tidak valid (gunakan http://host:port atau socks5://host:port)",
+            )
+        }
+        val startNs = System.nanoTime()
+        runCatching {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, port), timeoutMs)
+            }
+            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
+            ProxyNodeProbeResult(
+                endpoint = clean,
+                reachable = true,
+                latencyMs = elapsedMs,
+                detail = "Terhubung ($host:$port · ${elapsedMs}ms)",
+            )
+        }.getOrElse { err ->
+            ProxyNodeProbeResult(
+                endpoint = clean,
+                reachable = false,
+                latencyMs = -1,
+                detail = "Gagal ke $host:$port (${err.message ?: "timeout/ditolak"})",
+            )
+        }
+    }
+
+    suspend fun testProxyPool(pool: ProxyPool): ProxyPoolProbeResult = withContext(Dispatchers.IO) {
+        val endpoints = pool.endpoints.map { it.trim() }.filter { it.isNotEmpty() }
+        if (endpoints.isEmpty()) {
+            return@withContext ProxyPoolProbeResult(
+                totalCount = 0,
+                healthyCount = 0,
+                averageLatencyMs = -1,
+                summary = "Pool \"${pool.name}\" belum memiliki alamat server proxy (http:// atau socks5://).",
+            )
+        }
+        val results = coroutineScope {
+            endpoints.map { ep -> async { testProxyEndpoint(ep) } }.awaitAll()
+        }
+        val healthy = results.filter { it.reachable }
+        val avgMs = if (healthy.isNotEmpty()) healthy.map { it.latencyMs }.average().toInt() else -1
+        val summary = if (healthy.isNotEmpty()) {
+            "Uji TCP asli ${pool.name}: ${healthy.size}/${results.size} aktif · rata-rata ${avgMs}ms"
+        } else {
+            val firstErr = results.firstOrNull()?.detail ?: "semua node tidak merespons"
+            "Uji TCP asli ${pool.name}: 0/${results.size} aktif ($firstErr)"
+        }
+        ProxyPoolProbeResult(
+            totalCount = results.size,
+            healthyCount = healthy.size,
+            averageLatencyMs = avgMs,
+            summary = summary,
+        )
+    }
+
+    // ---- REAL OPENAI-COMPATIBLE ENDPOINT PROBE (LOCAL BRAIN / EXTERNAL AGENTS) ----
+
+    suspend fun testOpenAiEndpoint(
+        baseUrl: String,
+        apiKey: String? = null,
+        proxySpec: String? = null,
+    ): EndpointProbeResult = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        if (!isAllowedHttpUrl(cleanBase)) {
+            return@withContext EndpointProbeResult(false, -1, null, "URL endpoint tidak valid (wajib http:// atau https://).")
+        }
+        val modelsUrl = if (cleanBase.endsWith("/models")) cleanBase else "$cleanBase/models"
+        val headers = mutableMapOf(
+            "Accept" to "application/json",
+            "User-Agent" to CHROME_UA,
+        )
+        if (!apiKey.isNullOrBlank()) {
+            headers["Authorization"] = "Bearer ${apiKey.trim()}"
+        }
+        val startNs = System.nanoTime()
+        val resp = runCatching {
+            httpRequest("GET", modelsUrl, headers, null, proxySpec, timeoutMs = 10_000)
+        }.getOrElse { err ->
+            return@withContext EndpointProbeResult(
+                ok = false,
+                latencyMs = -1,
+                statusCode = null,
+                detail = "Tidak bisa menjangkau server: ${err.message ?: "koneksi gagal"}",
+            )
+        }
+        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
+        when {
+            resp.code in 200..299 -> {
+                val modelCount = runCatching { JSONObject(resp.body).optJSONArray("data")?.length() }.getOrNull()
+                val modelInfo = if (modelCount != null) " · $modelCount model terdeteksi" else ""
+                EndpointProbeResult(true, elapsedMs, resp.code, "Terhubung (HTTP ${resp.code} · ${elapsedMs}ms$modelInfo)")
+            }
+            resp.code == 401 || resp.code == 403 -> {
+                EndpointProbeResult(false, elapsedMs, resp.code, "Server aktif (${elapsedMs}ms) tetapi API Key ditolak (HTTP ${resp.code}).")
+            }
+            else -> {
+                EndpointProbeResult(false, elapsedMs, resp.code, "Server merespons HTTP ${resp.code} (${elapsedMs}ms).")
+            }
+        }
+    }
+
+    // ---- REAL WEBDAV HTTP SYNC (OPTIONS / PUT / GET) ----
+
+    private fun buildWebDavTarget(baseUrl: String): String {
+        val clean = baseUrl.trim().trimEnd('/')
+        return if (clean.endsWith(".maam", ignoreCase = true)) clean else "$clean/muse-r-backup.maam"
+    }
+
+    private fun webDavHeaders(user: String, password: String): Map<String, String> {
+        val headers = mutableMapOf("User-Agent" to CHROME_UA)
+        if (user.isNotBlank() || password.isNotBlank()) {
+            val rawCreds = "$user:$password".toByteArray(StandardCharsets.UTF_8)
+            headers["Authorization"] = "Basic ${Base64.encodeToString(rawCreds, Base64.NO_WRAP)}"
+        }
+        return headers
+    }
+
+    suspend fun testWebDavConnection(
+        baseUrl: String,
+        user: String,
+        password: String,
+        proxySpec: String? = null,
+    ): EndpointProbeResult = withContext(Dispatchers.IO) {
+        val clean = baseUrl.trim()
+        if (!isAllowedHttpUrl(clean)) {
+            return@withContext EndpointProbeResult(false, -1, null, "URL WebDAV belum valid (harus diawali http:// atau https://).")
+        }
+        val startNs = System.nanoTime()
+        val resp = runCatching {
+            httpRequest("OPTIONS", clean, webDavHeaders(user, password), null, proxySpec, timeoutMs = 12_000)
+        }.getOrElse { err ->
+            return@withContext EndpointProbeResult(false, -1, null, "Gagal terhubung ke WebDAV: ${err.message ?: "koneksi gagal"}")
+        }
+        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
+        when {
+            resp.code in 200..299 || resp.code == 207 -> {
+                EndpointProbeResult(true, elapsedMs, resp.code, "WebDAV terhubung (HTTP ${resp.code} · ${elapsedMs}ms)")
+            }
+            resp.code == 401 || resp.code == 403 -> {
+                EndpointProbeResult(false, elapsedMs, resp.code, "Autentikasi WebDAV ditolak (HTTP ${resp.code}). Periksa username & password.")
+            }
+            else -> {
+                EndpointProbeResult(false, elapsedMs, resp.code, "Server WebDAV merespons HTTP ${resp.code} (${elapsedMs}ms).")
+            }
+        }
+    }
+
+    suspend fun uploadWebDavBackup(
+        baseUrl: String,
+        user: String,
+        password: String,
+        encryptedPayload: String,
+        proxySpec: String? = null,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val targetUrl = buildWebDavTarget(baseUrl)
+            require(isAllowedHttpUrl(targetUrl)) { "URL WebDAV tidak valid." }
+            val headers = webDavHeaders(user, password) + ("Content-Type" to "application/octet-stream")
+            val resp = httpRequest("PUT", targetUrl, headers, encryptedPayload, proxySpec, timeoutMs = 25_000)
+            if (resp.code !in 200..299) {
+                error("Gagal unggah ke WebDAV (HTTP ${resp.code})")
+            }
+            resp.code
+        }
+    }
+
+    suspend fun downloadWebDavBackup(
+        baseUrl: String,
+        user: String,
+        password: String,
+        proxySpec: String? = null,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val targetUrl = buildWebDavTarget(baseUrl)
+            require(isAllowedHttpUrl(targetUrl)) { "URL WebDAV tidak valid." }
+            val resp = httpRequest("GET", targetUrl, webDavHeaders(user, password), null, proxySpec, timeoutMs = 25_000)
+            if (resp.code == 404) {
+                error("Berkas muse-r-backup.maam belum ditemukan di WebDAV (404).")
+            }
+            if (resp.code !in 200..299) {
+                error("Gagal mengunduh dari WebDAV (HTTP ${resp.code})")
+            }
+            require(resp.body.isNotBlank()) { "Berkas backup di WebDAV kosong." }
+            resp.body
+        }
+    }
+
     // ---- Helpers ----
 
     fun extractCookieValue(cookieHeader: String, targetName: String): String? {
@@ -371,7 +603,7 @@ object RealProtocolClient {
     }
 
     private fun parseJavaProxy(proxySpec: String?): Proxy? {
-        val raw = proxySpec?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("socks") } ?: return null
+        val raw = proxySpec?.trim()?.takeIf { isValidProxyUrl(it) } ?: return null
         val uri = runCatching { URI(raw) }.getOrNull() ?: return null
         val host = uri.host ?: return null
         val port = uri.port.takeIf { it in 1..65535 } ?: return null

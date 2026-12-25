@@ -11,8 +11,8 @@ android {
         applicationId = "com.aistudio.diehao.mxpkqr"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.9.15"
+        versionCode = 2
+        versionName = "1.0.0"
     }
 
     signingConfigs {
@@ -59,4 +59,5 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended:1.7.0")
+    implementation("androidx.webkit:webkit:1.12.1")
 }

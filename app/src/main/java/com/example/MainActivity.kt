@@ -90,6 +90,7 @@ fun DiehaoApp(viewModel: DiehaoViewModel = viewModel()) {
     var showAccountGroups by remember { mutableStateOf(false) }
     var showApprovalsSheet by remember { mutableStateOf(false) }
     var editingAccountId by remember { mutableStateOf<String?>(null) }
+    var openSyncSheetSignal by remember { mutableStateOf(0) }
 
     LaunchedEffect(state.snackbarMessage) {
         val msg = state.snackbarMessage ?: return@LaunchedEffect
@@ -213,6 +214,10 @@ fun DiehaoApp(viewModel: DiehaoViewModel = viewModel()) {
                                         onToggleSort = viewModel::toggleSortOrder,
                                         onSyncAllLiveSessions = viewModel::syncAllLiveSessions,
                                         onClearDemoData = viewModel::clearDemoDataForFreshStart,
+                                        onOpenMaamImport = {
+                                            viewModel.selectTab(MainTab.ME)
+                                            openSyncSheetSignal++
+                                        },
                                         onShowAddAccount = { showAddAccount = true },
                                         onShowCreateGroup = { showCreateGroup = true },
                                         onOpenBroadcastSettings = {
@@ -257,6 +262,7 @@ fun DiehaoApp(viewModel: DiehaoViewModel = viewModel()) {
 
                                     MainTab.ME -> MeScreen(
                                         state = state,
+                                        openSyncSheetSignal = openSyncSheetSignal,
                                         onOpenMuseSpaces = { viewModel.openMuseSpaces() },
                                         onOpenApprovals = { viewModel.openApprovalsTab() },
                                         onOpenWorkspace = viewModel::openWorkspace,
@@ -268,6 +274,9 @@ fun DiehaoApp(viewModel: DiehaoViewModel = viewModel()) {
                                         onUpdateCloudSync = viewModel::updateCloudSync,
                                         onImportMaam = viewModel::importMaamBackup,
                                         onExportMaam = viewModel::exportMaamBackup,
+                                        onTestWebDav = viewModel::testWebDavConnection,
+                                        onUploadWebDav = viewModel::uploadBackupToWebDav,
+                                        onDownloadWebDav = viewModel::downloadBackupFromWebDav,
                                         onNotify = viewModel::showMessage,
                                     )
                                 }
@@ -337,6 +346,7 @@ fun DiehaoApp(viewModel: DiehaoViewModel = viewModel()) {
                                         account = account,
                                         allAccounts = state.accounts,
                                         cookieVault = viewModel.cookieVault,
+                                        resolvedProxyUrl = viewModel.resolveProxyUrlForAccount(account),
                                         targetUrl = screen.targetUrl,
                                         spaceTitle = screen.spaceTitle,
                                         onBack = viewModel::navigateBackToTabs,
@@ -367,14 +377,17 @@ fun DiehaoApp(viewModel: DiehaoViewModel = viewModel()) {
                                 onDeleteCustomSite = viewModel::deleteCustomSite,
                                 onAddExternalAgent = viewModel::addExternalAgent,
                                 onDeleteExternalAgent = viewModel::deleteExternalAgent,
+                                onTestExternalAgent = viewModel::testExternalAgentConnection,
                                 onUpdateLocalBrain = viewModel::updateLocalBrain,
-                                onNotify = viewModel::showMessage,
+                                onTestLocalBrain = viewModel::testLocalBrainConnection,
                             )
 
                             is ActiveScreen.Settings -> SwipeableSettingsScreen(
                                 state = state,
                                 initialCategory = screen.initialCategory,
                                 onUpdateSettings = viewModel::updateSettings,
+                                onRunBroadcast = viewModel::runRealBroadcast,
+                                onTestUpstreamProxy = viewModel::testUpstreamProxy,
                                 onClose = viewModel::navigateBackToTabs,
                                 onNotify = viewModel::showMessage,
                             )

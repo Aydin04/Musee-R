@@ -598,6 +598,7 @@ class LocalEncryptedStore(context: Context) {
                     put("regionSummary", p.regionSummary)
                     put("latencyMs", p.latencyMs)
                     put("rotating", p.rotating)
+                    put("endpoints", JSONArray(p.endpoints))
                 },
             )
         }
@@ -607,14 +608,21 @@ class LocalEncryptedStore(context: Context) {
         if (arr == null) return emptyList()
         return List(arr.length()) { i ->
             val o = arr.getJSONObject(i)
+            val epArr = o.optJSONArray("endpoints")
+            val endpoints = if (epArr != null) {
+                List(epArr.length()) { epArr.optString(it) }.filter { it.isNotBlank() }
+            } else {
+                emptyList()
+            }
             ProxyPool(
                 id = o.optString("id"),
                 name = o.optString("name"),
-                nodeCount = o.optInt("nodeCount", 1),
-                healthyCount = o.optInt("healthyCount", 1),
+                nodeCount = o.optInt("nodeCount", endpoints.size),
+                healthyCount = o.optInt("healthyCount", 0),
                 regionSummary = o.optString("regionSummary"),
-                latencyMs = o.optInt("latencyMs", 40),
+                latencyMs = o.optInt("latencyMs", -1),
                 rotating = o.optBoolean("rotating", false),
+                endpoints = endpoints,
             )
         }
     }
@@ -663,7 +671,16 @@ class LocalEncryptedStore(context: Context) {
 
     private fun encodeExternalAgents(list: List<ExternalAgent>) = JSONArray().apply {
         list.forEach { e ->
-            put(JSONObject().apply { put("id", e.id); put("name", e.name); put("baseUrl", e.baseUrl); put("modelId", e.modelId); put("protocol", e.protocol) })
+            put(
+                JSONObject().apply {
+                    put("id", e.id)
+                    put("name", e.name)
+                    put("baseUrl", e.baseUrl)
+                    put("modelId", e.modelId)
+                    put("protocol", e.protocol)
+                    if (e.apiKey.isNotBlank()) put("apiKey", e.apiKey)
+                },
+            )
         }
     }
 
@@ -671,7 +688,14 @@ class LocalEncryptedStore(context: Context) {
         if (arr == null) return emptyList()
         return List(arr.length()) { i ->
             val o = arr.getJSONObject(i)
-            ExternalAgent(o.optString("id"), o.optString("name"), o.optString("baseUrl"), o.optString("modelId"), o.optString("protocol"))
+            ExternalAgent(
+                id = o.optString("id"),
+                name = o.optString("name"),
+                baseUrl = o.optString("baseUrl"),
+                modelId = o.optString("modelId"),
+                protocol = o.optString("protocol"),
+                apiKey = o.optString("apiKey", ""),
+            )
         }
     }
 
@@ -685,7 +709,7 @@ class LocalEncryptedStore(context: Context) {
     private fun decodeLocalBrain(o: JSONObject?): LocalBrainConfig {
         if (o == null) return LocalBrainConfig()
         return LocalBrainConfig(
-            enabled = o.optBoolean("enabled", true),
+            enabled = o.optBoolean("enabled", false),
             providerLabel = o.optString("providerLabel", "OpenAI-Compatible Local"),
             endpointUrl = o.optString("endpointUrl", "http://127.0.0.1:11434/v1"),
             autoSummarizeContext = o.optBoolean("autoSummarizeContext", true),
@@ -695,6 +719,7 @@ class LocalEncryptedStore(context: Context) {
     private fun encodeCloudSync(c: CloudSyncConfig) = JSONObject().apply {
         put("webDavUrl", c.webDavUrl)
         put("webDavUser", c.webDavUser)
+        if (c.webDavPassword.isNotBlank()) put("webDavPassword", c.webDavPassword)
         put("autoSyncOnLaunch", c.autoSyncOnLaunch)
         put("lastSyncedLabel", c.lastSyncedLabel)
     }
@@ -702,9 +727,10 @@ class LocalEncryptedStore(context: Context) {
     private fun decodeCloudSync(o: JSONObject?): CloudSyncConfig {
         if (o == null) return CloudSyncConfig()
         return CloudSyncConfig(
-            webDavUrl = o.optString("webDavUrl", "https://dav.example.com/muse-r/"),
-            webDavUser = o.optString("webDavUser", "muse-r-sync"),
-            autoSyncOnLaunch = o.optBoolean("autoSyncOnLaunch", true),
+            webDavUrl = o.optString("webDavUrl", ""),
+            webDavUser = o.optString("webDavUser", ""),
+            webDavPassword = o.optString("webDavPassword", ""),
+            autoSyncOnLaunch = o.optBoolean("autoSyncOnLaunch", false),
             lastSyncedLabel = o.optString("lastSyncedLabel", "Belum disinkronkan"),
         )
     }

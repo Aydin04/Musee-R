@@ -70,6 +70,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
 import com.example.data.RealProtocolClient
 import com.example.data.StoredCookieEntry
 import com.example.data.WebViewCookieVault
@@ -78,7 +81,9 @@ import com.example.model.AiPlatform
 import com.example.ui.components.MuseAvatarBox
 import com.example.ui.theme.ToneColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
+import kotlin.coroutines.resume
 
 private fun isRunningOnEmulator(): Boolean {
     val fp = Build.FINGERPRINT.lowercase()
@@ -102,6 +107,7 @@ fun AccountWebScreen(
     account: AiAccount,
     allAccounts: List<AiAccount>,
     cookieVault: WebViewCookieVault,
+    resolvedProxyUrl: String? = null,
     targetUrl: String?,
     spaceTitle: String?,
     onBack: () -> Unit,
@@ -128,10 +134,12 @@ fun AccountWebScreen(
     var moreMenuOpen by remember { mutableStateOf(false) }
     var switcherOpen by remember { mutableStateOf(false) }
     var showSplash by remember(account.id, effectiveUrl, webInstanceKey) { mutableStateOf(true) }
+    var activeProxyApplied by remember(account.id, resolvedProxyUrl) { mutableStateOf(false) }
 
-    // Swap isolated per-account cookies during Splash BEFORE mounting WebView
-    LaunchedEffect(account.id, effectiveUrl, webInstanceKey) {
+    // Swap isolated per-account cookies + apply real WebView proxy override BEFORE mounting WebView
+    LaunchedEffect(account.id, effectiveUrl, resolvedProxyUrl, webInstanceKey) {
         cookieVault.activateAccountSession(account)
+        activeProxyApplied = applyWebViewProxy(resolvedProxyUrl)
         delay(450)
         showSplash = false
     }
@@ -139,7 +147,11 @@ fun AccountWebScreen(
     val hostLabel = remember(effectiveUrl) {
         runCatching { Uri.parse(effectiveUrl).host }.getOrNull().orEmpty().ifBlank { account.platform.shortDomain }
     }
-    val isolationTag = if (account.proxyLabel != null) "Proxy · ${account.proxyLabel}" else "Container Terisolasi"
+    val isolationTag = when {
+        activeProxyApplied && resolvedProxyUrl != null -> "Proxy Aktif · ${account.proxyLabel ?: "Upstream"}"
+        account.proxyLabel != null -> "Proxy · ${account.proxyLabel}"
+        else -> "Container Terisolasi"
+    }
 
     if (showSplash) {
         Box(
@@ -612,3 +624,30 @@ fun AccountWebScreen(
         }
     }
 }
+
+private suspend fun applyWebViewProxy(proxyUrl: String?): Boolean {
+    return runCatching {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            return false
+        }
+        val controller = ProxyController.getInstance()
+        val executor = java.util.concurrent.Executor { it.run() }
+        val validUrl = proxyUrl?.trim()?.takeIf { RealProtocolClient.isValidProxyUrl(it) }
+        suspendCancellableCoroutine { cont ->
+            if (validUrl != null) {
+                val config = ProxyConfig.Builder()
+                    .addProxyRule(validUrl)
+                    .addDirect()
+                    .build()
+                controller.setProxyOverride(config, executor) {
+                    if (cont.isActive) cont.resume(true)
+                }
+            } else {
+                controller.clearProxyOverride(executor) {
+                    if (cont.isActive) cont.resume(false)
+                }
+            }
+        }
+    }.getOrDefault(false)
+}
+

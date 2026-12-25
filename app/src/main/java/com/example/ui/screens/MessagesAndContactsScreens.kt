@@ -32,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FolderOpen
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.CheckBox
 import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
 import androidx.compose.material.icons.outlined.PersonAdd
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -112,6 +114,7 @@ fun MessagesScreen(
     onToggleSort: () -> Unit,
     onSyncAllLiveSessions: () -> Unit,
     onClearDemoData: () -> Unit,
+    onOpenMaamImport: () -> Unit,
     onShowAddAccount: () -> Unit,
     onShowCreateGroup: () -> Unit,
     onOpenBroadcastSettings: () -> Unit,
@@ -121,6 +124,7 @@ fun MessagesScreen(
     var moreMenuOpen by remember { mutableStateOf(false) }
     var batchGroupMenuOpen by remember { mutableStateOf(false) }
     var inspectingGroupId by remember { mutableStateOf<String?>(null) }
+    var confirmResetDialog by remember { mutableStateOf(false) }
 
     val filteredAccounts = remember(
         state.accounts,
@@ -347,7 +351,7 @@ fun MessagesScreen(
                                 )
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                                 DropdownMenuItem(
-                                    text = { Text("Mulai Bersih (Hapus Data Contoh)", color = MaterialTheme.colorScheme.error) },
+                                    text = { Text("Reset Semua Data Lokal", color = MaterialTheme.colorScheme.error) },
                                     leadingIcon = {
                                         Icon(
                                             Icons.Default.DeleteOutline,
@@ -357,7 +361,7 @@ fun MessagesScreen(
                                     },
                                     onClick = {
                                         moreMenuOpen = false
-                                        onClearDemoData()
+                                        confirmResetDialog = true
                                     },
                                 )
                             }
@@ -563,7 +567,11 @@ fun MessagesScreen(
                 ) {
                     if (providerSections.isEmpty()) {
                         item {
-                            EmptyHomeAccountsCard(onShowAddAccount = onShowAddAccount)
+                            EmptyHomeAccountsCard(
+                                hasSearchQuery = state.searchQuery.isNotBlank(),
+                                onShowAddAccount = onShowAddAccount,
+                                onOpenMaamImport = onOpenMaamImport,
+                            )
                         }
                     } else {
                         providerSections.forEach { (platform, accs) ->
@@ -615,7 +623,11 @@ fun MessagesScreen(
             ) {
                 if (providerSections.isEmpty()) {
                     item(span = { GridItemSpan(3) }) {
-                        EmptyHomeAccountsCard(onShowAddAccount = onShowAddAccount)
+                        EmptyHomeAccountsCard(
+                            hasSearchQuery = state.searchQuery.isNotBlank(),
+                            onShowAddAccount = onShowAddAccount,
+                            onOpenMaamImport = onOpenMaamImport,
+                        )
                     }
                 } else {
                     providerSections.forEachIndexed { sectionIndex, (platform, accs) ->
@@ -666,6 +678,31 @@ fun MessagesScreen(
             onAdjustSubAgents = { delta -> onAdjustGroupSubAgents(inspectingGroup.id, delta) },
         )
     }
+
+    if (confirmResetDialog) {
+        AlertDialog(
+            onDismissRequest = { confirmResetDialog = false },
+            title = { Text("Reset Semua Data Lokal?") },
+            text = {
+                Text("Semua akun, grup, Space, Artifacts, dan cookie sesi yang tersimpan di perangkat ini akan dihapus. Pastikan Anda sudah mengekspor backup .maam bila perlu.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmResetDialog = false
+                        onClearDemoData()
+                    },
+                ) {
+                    Text("Hapus Semua", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmResetDialog = false }) {
+                    Text("Batal")
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -699,27 +736,70 @@ private fun ProviderSectionLabel(
 }
 
 @Composable
-private fun EmptyHomeAccountsCard(onShowAddAccount: () -> Unit) {
+private fun EmptyHomeAccountsCard(
+    hasSearchQuery: Boolean,
+    onShowAddAccount: () -> Unit,
+    onOpenMaamImport: () -> Unit,
+) {
     Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 12.dp),
     ) {
         Column(
-            modifier = Modifier.padding(24.dp),
+            modifier = Modifier.padding(horizontal = 24.dp, vertical = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Belum ada akun ditemukan", style = MaterialTheme.typography.titleSmall)
+            Image(
+                painter = painterResource(id = R.drawable.muser_brand_mark),
+                contentDescription = "Muse-R",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(RoundedCornerShape(16.dp)),
+            )
             Text(
-                text = "Ketuk tombol di bawah untuk menautkan akun AI baru.",
+                text = if (hasSearchQuery) "Akun tidak ditemukan" else "Selamat Datang di Muse-R",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = if (hasSearchQuery) {
+                    "Coba kata kunci lain atau tautkan akun AI baru."
+                } else {
+                    "Tautkan akun Muse atau platform AI lainnya dalam sesi terisolasi, atau pulihkan data & cookie dari berkas backup .maam Anda."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
-            Button(onClick = onShowAddAccount) {
+            Spacer(Modifier.height(2.dp))
+            Button(
+                onClick = onShowAddAccount,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("welcome_add_account_button"),
+            ) {
                 Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Text(" Tambah Akun")
+                Text(" Tambah Akun & Login")
+            }
+            if (!hasSearchQuery) {
+                OutlinedButton(
+                    onClick = onOpenMaamImport,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("welcome_import_maam_button"),
+                ) {
+                    Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Text(" Impor Backup .maam")
+                }
             }
         }
     }

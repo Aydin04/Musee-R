@@ -51,6 +51,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,22 +78,32 @@ private enum class MeInfoSheet { NONE, QUOTA, SYNC, PROXIES }
 @Composable
 fun MeScreen(
     state: DiehaoUiState,
+    openSyncSheetSignal: Int = 0,
     onOpenMuseSpaces: () -> Unit,
     onOpenApprovals: () -> Unit,
     onOpenWorkspace: () -> Unit,
     onOpenSettings: (SettingsCategory?) -> Unit,
     onCycleTheme: () -> Unit,
-    onAddProxyPool: (String, String, Int, Boolean) -> Unit,
+    onAddProxyPool: (String, String, String, Boolean) -> Unit,
     onDeleteProxyPool: (String) -> Unit,
     onTestProxyPoolLatency: (String) -> Unit,
     onUpdateCloudSync: ((CloudSyncConfig) -> CloudSyncConfig) -> Unit,
     onImportMaam: (String, String, (Result<String>) -> Unit) -> Unit,
     onExportMaam: (String, (Result<String>) -> Unit) -> Unit,
+    onTestWebDav: () -> Unit,
+    onUploadWebDav: (String, () -> Unit) -> Unit,
+    onDownloadWebDav: (String, () -> Unit) -> Unit,
     onNotify: (String) -> Unit,
 ) {
     var activeSheet by remember { mutableStateOf(MeInfoSheet.NONE) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var showThanksDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(openSyncSheetSignal) {
+        if (openSyncSheetSignal > 0) {
+            activeSheet = MeInfoSheet.SYNC
+        }
+    }
 
     val avgQuota = remember(state.accounts) {
         if (state.accounts.isEmpty()) 0 else state.accounts.map { it.quotaPercent }.average().toInt()
@@ -170,7 +181,7 @@ fun MeScreen(
                         icon = Icons.Default.BarChart,
                         tone = ToneColors.Indigo,
                         title = "Dasbor Kuota",
-                        subtitle = "Rata-rata $avgQuota% lega",
+                        subtitle = if (state.accounts.isEmpty()) "Belum ada akun" else "Rata-rata $avgQuota% lega",
                         onClick = { activeSheet = MeInfoSheet.QUOTA },
                         modifier = Modifier.weight(1f).testTag("me_quota_tile"),
                     )
@@ -295,6 +306,13 @@ fun MeScreen(
                 when (activeSheet) {
                     MeInfoSheet.QUOTA -> {
                         Text("Dasbor Kuota Multi-Platform (${state.accounts.size} Akun)", style = MaterialTheme.typography.titleMedium)
+                        if (state.accounts.isEmpty()) {
+                            Text(
+                                text = "Belum ada akun tertaut. Tambahkan akun di Beranda untuk memantau sisa kuota secara otomatis.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         state.accounts.forEach { acc ->
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(
@@ -322,6 +340,9 @@ fun MeScreen(
                         onUpdateConfig = onUpdateCloudSync,
                         onImportMaam = onImportMaam,
                         onExportMaam = onExportMaam,
+                        onTestWebDav = onTestWebDav,
+                        onUploadWebDav = onUploadWebDav,
+                        onDownloadWebDav = onDownloadWebDav,
                         onNotify = onNotify,
                     )
 
@@ -357,10 +378,11 @@ fun WorkspaceSubScreen(
     onDeleteTemplate: (String) -> Unit,
     onAddCustomSite: (String, String, String) -> Unit,
     onDeleteCustomSite: (String) -> Unit,
-    onAddExternalAgent: (String, String, String, String) -> Unit,
+    onAddExternalAgent: (String, String, String, String, String) -> Unit,
     onDeleteExternalAgent: (String) -> Unit,
+    onTestExternalAgent: (String) -> Unit,
     onUpdateLocalBrain: ((LocalBrainConfig) -> LocalBrainConfig) -> Unit,
-    onNotify: (String) -> Unit,
+    onTestLocalBrain: () -> Unit,
 ) {
     BackHandler { onBack() }
     var activeTool by remember { mutableStateOf(WorkspaceToolSheet.NONE) }
@@ -491,8 +513,9 @@ fun WorkspaceSubScreen(
         onDeleteCustomSite = onDeleteCustomSite,
         onAddExternalAgent = onAddExternalAgent,
         onDeleteExternalAgent = onDeleteExternalAgent,
+        onTestExternalAgent = onTestExternalAgent,
         onUpdateLocalBrain = onUpdateLocalBrain,
-        onNotify = onNotify,
+        onTestLocalBrain = onTestLocalBrain,
     )
 }
 

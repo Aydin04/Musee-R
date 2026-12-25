@@ -42,6 +42,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -75,6 +76,8 @@ fun SwipeableSettingsScreen(
     state: DiehaoUiState,
     initialCategory: SettingsCategory?,
     onUpdateSettings: ((SettingsState) -> SettingsState) -> Unit,
+    onRunBroadcast: (String, (String) -> Unit) -> Unit,
+    onTestUpstreamProxy: () -> Unit,
     onClose: () -> Unit,
     onNotify: (String) -> Unit,
 ) {
@@ -429,10 +432,17 @@ fun SwipeableSettingsScreen(
 
                         SettingsCategory.BROADCAST -> {
                             item {
-                                SettingsCardSection(title = "Broadcast ke Multi-Akun") {
+                                SettingsCardSection(title = "Broadcast HTTP ke Agen API") {
                                     var prompt by remember { mutableStateOf("") }
+                                    var isSending by remember { mutableStateOf(false) }
+                                    var lastResult by remember { mutableStateOf<String?>(null) }
+                                    val targetCount = state.externalAgents.size + if (state.localBrain.enabled) 1 else 0
                                     Text(
-                                        text = "Kirim satu pertanyaan ke ${state.accounts.size} akun AI sekaligus untuk membandingkan hasil.",
+                                        text = if (targetCount > 0) {
+                                            "Kirim satu pertanyaan lewat HTTP asli ke $targetCount agen OpenAI/Ollama aktif sekaligus. Hasil otomatis disimpan ke tab Artifacts."
+                                        } else {
+                                            "Belum ada Agen API / Local Brain aktif. Tambahkan di Saya → AI Tools → Agen API atau aktifkan Local Brain untuk broadcast HTTP."
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -447,15 +457,34 @@ fun SwipeableSettingsScreen(
                                     Spacer(Modifier.height(10.dp))
                                     Button(
                                         onClick = {
-                                            if (prompt.isNotBlank()) {
-                                                onNotify("Broadcast dikirim ke ${state.accounts.size} akun")
+                                            if (prompt.isNotBlank() && !isSending) {
+                                                isSending = true
+                                                val p = prompt
+                                                onRunBroadcast(p) { out ->
+                                                    lastResult = out
+                                                    isSending = false
+                                                }
                                                 prompt = ""
                                             }
                                         },
-                                        enabled = prompt.isNotBlank(),
+                                        enabled = prompt.isNotBlank() && !isSending,
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
-                                        Text("Kirim ke ${state.accounts.size} Akun")
+                                        Text(if (isSending) "Mengirim HTTP..." else "Kirim ke $targetCount Agen API")
+                                    }
+                                    if (!lastResult.isNullOrBlank()) {
+                                        Spacer(Modifier.height(10.dp))
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(
+                                                text = lastResult.orEmpty().take(700),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                modifier = Modifier.padding(12.dp),
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -465,7 +494,7 @@ fun SwipeableSettingsScreen(
                             item {
                                 SettingsToggleCard(
                                     title = "Enkripsi Legacy Cookie Vault (Keystore)",
-                                    subtitle = "Enkripsi AES-256-GCM otomatis untuk cookie akun di Android lama",
+                                    subtitle = "Enkripsi AES-256-GCM otomatis untuk cookie akun di perangkat ini",
                                     checked = settings.encryptLegacyCookies,
                                     onCheckedChange = { v -> onUpdateSettings { it.copy(encryptLegacyCookies = v) } },
                                 )
@@ -491,10 +520,18 @@ fun SwipeableSettingsScreen(
                                     OutlinedTextField(
                                         value = settings.upstreamProxyUrl,
                                         onValueChange = { v -> onUpdateSettings { it.copy(upstreamProxyUrl = v) } },
-                                        placeholder = { Text("socks5://127.0.0.1:7890") },
+                                        placeholder = { Text("socks5://127.0.0.1:7890 atau http://host:port") },
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth(),
                                     )
+                                    Spacer(Modifier.height(8.dp))
+                                    OutlinedButton(
+                                        onClick = onTestUpstreamProxy,
+                                        enabled = settings.upstreamProxyUrl.isNotBlank(),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text("Uji Koneksi TCP Proxy Upstream")
+                                    }
                                 }
                             }
                         }

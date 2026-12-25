@@ -92,10 +92,11 @@ fun WorkspaceToolModalSheet(
     onDeleteTemplate: (String) -> Unit,
     onAddCustomSite: (String, String, String) -> Unit,
     onDeleteCustomSite: (String) -> Unit,
-    onAddExternalAgent: (String, String, String, String) -> Unit,
+    onAddExternalAgent: (String, String, String, String, String) -> Unit,
     onDeleteExternalAgent: (String) -> Unit,
+    onTestExternalAgent: (String) -> Unit,
     onUpdateLocalBrain: ((LocalBrainConfig) -> LocalBrainConfig) -> Unit,
-    onNotify: (String) -> Unit,
+    onTestLocalBrain: () -> Unit,
 ) {
     if (tool == WorkspaceToolSheet.NONE) return
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -135,12 +136,13 @@ fun WorkspaceToolModalSheet(
                     agents = state.externalAgents,
                     onAdd = onAddExternalAgent,
                     onDelete = onDeleteExternalAgent,
+                    onTest = onTestExternalAgent,
                 )
 
                 WorkspaceToolSheet.LOCAL_BRAIN -> LocalBrainContent(
                     config = state.localBrain,
                     onUpdate = onUpdateLocalBrain,
-                    onTest = { onNotify("Koneksi Local Brain (${state.localBrain.endpointUrl}) siap") },
+                    onTest = onTestLocalBrain,
                 )
 
                 WorkspaceToolSheet.NONE -> Unit
@@ -358,16 +360,18 @@ private fun CustomSitesCrudContent(
 @Composable
 private fun ExternalAgentsCrudContent(
     agents: List<ExternalAgent>,
-    onAdd: (String, String, String, String) -> Unit,
+    onAdd: (String, String, String, String, String) -> Unit,
     onDelete: (String) -> Unit,
+    onTest: (String) -> Unit,
 ) {
     var name by remember { mutableStateOf("") }
     var baseUrl by remember { mutableStateOf("https://api.openai.com/v1") }
     var modelId by remember { mutableStateOf("") }
+    var apiKey by remember { mutableStateOf("") }
     var protocol by remember { mutableStateOf("OpenAI API") }
-    val protocols = listOf("OpenAI API", "Anthropic API", "Ollama / Local", "CLI Bridge")
+    val protocols = listOf("OpenAI API", "Ollama / Local", "OpenRouter")
 
-    Text("Agen API / CLI Eksternal (${agents.size})", style = MaterialTheme.typography.titleMedium)
+    Text("Agen API Eksternal (${agents.size})", style = MaterialTheme.typography.titleMedium)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         protocols.forEach { p ->
             FilterChip(selected = protocol == p, onClick = { protocol = p }, label = { Text(p) })
@@ -377,14 +381,14 @@ private fun ExternalAgentsCrudContent(
         value = name,
         onValueChange = { name = it },
         label = { Text("Nama Agen") },
-        placeholder = { Text("mis. Claude Sonnet API") },
+        placeholder = { Text("mis. DeepSeek Chat / Ollama") },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
     OutlinedTextField(
         value = baseUrl,
         onValueChange = { baseUrl = it },
-        label = { Text("Base URL / Endpoint") },
+        label = { Text("Base URL OpenAI-Compatible") },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
@@ -392,15 +396,24 @@ private fun ExternalAgentsCrudContent(
         value = modelId,
         onValueChange = { modelId = it },
         label = { Text("Model ID") },
-        placeholder = { Text("mis. deepseek-reasoner / qwen2.5-coder") },
+        placeholder = { Text("mis. deepseek-chat / qwen2.5-coder") },
         singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = apiKey,
+        onValueChange = { apiKey = it },
+        label = { Text("API Key (opsional untuk Ollama lokal)") },
+        singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
         modifier = Modifier.fillMaxWidth(),
     )
     Button(
         onClick = {
-            onAdd(name, baseUrl, modelId, protocol)
+            onAdd(name, baseUrl, modelId, protocol, apiKey)
             name = ""
             modelId = ""
+            apiKey = ""
         },
         enabled = name.isNotBlank() && baseUrl.isNotBlank(),
     ) {
@@ -417,7 +430,7 @@ private fun ExternalAgentsCrudContent(
             Row(
                 modifier = Modifier.padding(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -425,6 +438,9 @@ private fun ExternalAgentsCrudContent(
                         StatusMiniChip(text = agent.protocol, tint = ToneColors.Emerald)
                     }
                     Text("${agent.modelId} · ${agent.baseUrl}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                IconButton(onClick = { onTest(agent.id) }) {
+                    Icon(Icons.Default.Speed, contentDescription = "Uji koneksi ${agent.name}", tint = MaterialTheme.colorScheme.primary)
                 }
                 IconButton(onClick = { onDelete(agent.id) }) {
                     Icon(Icons.Default.DeleteOutline, contentDescription = "Hapus agen", tint = MaterialTheme.colorScheme.error)
@@ -500,14 +516,14 @@ private fun LocalBrainContent(
 @Composable
 fun ProxyPoolSheetContent(
     pools: List<ProxyPool>,
-    onAddPool: (String, String, Int, Boolean) -> Unit,
+    onAddPool: (String, String, String, Boolean) -> Unit,
     onDeletePool: (String) -> Unit,
     onTestLatency: (String) -> Unit,
 ) {
-    var showAddForm by remember { mutableStateOf(false) }
+    var showAddForm by remember { mutableStateOf(pools.isEmpty()) }
     var name by remember { mutableStateOf("") }
     var region by remember { mutableStateOf("Singapura") }
-    var countText by remember { mutableStateOf("6") }
+    var endpointsText by remember { mutableStateOf("") }
     var rotating by remember { mutableStateOf(false) }
 
     Row(
@@ -529,53 +545,69 @@ fun ProxyPoolSheetContent(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Nama Pool") },
-                    placeholder = { Text("mis. HK-Dedicated") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("Nama Pool") },
+                        placeholder = { Text("mis. SG-Proxy") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
                     OutlinedTextField(
                         value = region,
                         onValueChange = { region = it },
                         label = { Text("Wilayah") },
                         singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedTextField(
-                        value = countText,
-                        onValueChange = { countText = it.filter(Char::isDigit) },
-                        label = { Text("Node") },
-                        singleLine = true,
-                        modifier = Modifier.weight(0.5f),
+                        modifier = Modifier.weight(0.8f),
                     )
                 }
+                OutlinedTextField(
+                    value = endpointsText,
+                    onValueChange = { endpointsText = it },
+                    label = { Text("Daftar Server Proxy (1 URL per baris)") },
+                    placeholder = { Text("http://1.2.3.4:8080\nsocks5://127.0.0.1:7890") },
+                    minLines = 2,
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("Rotasi IP Otomatis", style = MaterialTheme.typography.bodyMedium)
+                    Text("Rotasi Node Otomatis", style = MaterialTheme.typography.bodyMedium)
                     Switch(checked = rotating, onCheckedChange = { rotating = it })
                 }
                 Button(
                     onClick = {
-                        onAddPool(name, region, countText.toIntOrNull() ?: 4, rotating)
+                        onAddPool(name, region, endpointsText, rotating)
                         name = ""
+                        endpointsText = ""
                         showAddForm = false
                     },
-                    enabled = name.isNotBlank(),
+                    enabled = name.isNotBlank() && endpointsText.isNotBlank(),
                 ) {
-                    Text("Simpan Proxy Pool")
+                    Text("Simpan & Uji TCP Asli")
                 }
             }
         }
     }
 
+    if (pools.isEmpty() && !showAddForm) {
+        Text(
+            text = "Belum ada Proxy Pool. Tambahkan alamat server http:// atau socks5:// untuk dipakai di akun dan WebView.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+
     pools.forEach { pool ->
+        val latencyLabel = when {
+            pool.latencyMs > 0 -> "${pool.latencyMs}ms"
+            pool.endpoints.isEmpty() -> "Tanpa URL"
+            else -> "Belum terhubung"
+        }
         Surface(
             shape = RoundedCornerShape(14.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -584,7 +616,7 @@ fun ProxyPoolSheetContent(
             Row(
                 modifier = Modifier.padding(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -595,13 +627,20 @@ fun ProxyPoolSheetContent(
                         )
                     }
                     Text(
-                        text = "${pool.regionSummary} · ${pool.latencyMs}ms · ${pool.healthyCount}/${pool.nodeCount} node sehat",
+                        text = "${pool.regionSummary} · $latencyLabel · ${pool.healthyCount}/${pool.nodeCount} node aktif",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (pool.endpoints.isNotEmpty()) {
+                        Text(
+                            text = pool.endpoints.first() + if (pool.endpoints.size > 1) " (+${pool.endpoints.size - 1} lainnya)" else "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
                 IconButton(onClick = { onTestLatency(pool.id) }) {
-                    Icon(Icons.Default.Speed, contentDescription = "Uji latensi ${pool.name}", tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.Default.Speed, contentDescription = "Uji latensi TCP ${pool.name}", tint = MaterialTheme.colorScheme.primary)
                 }
                 IconButton(onClick = { onDeletePool(pool.id) }) {
                     Icon(Icons.Default.DeleteOutline, contentDescription = "Hapus ${pool.name}", tint = MaterialTheme.colorScheme.error)
@@ -619,11 +658,14 @@ fun CloudSyncSheetContent(
     onUpdateConfig: ((CloudSyncConfig) -> CloudSyncConfig) -> Unit,
     onImportMaam: (String, String, (Result<String>) -> Unit) -> Unit,
     onExportMaam: (String, (Result<String>) -> Unit) -> Unit,
+    onTestWebDav: () -> Unit,
+    onUploadWebDav: (String, () -> Unit) -> Unit,
+    onDownloadWebDav: (String, () -> Unit) -> Unit,
     onNotify: (String) -> Unit,
 ) {
     val context = LocalContext.current
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Backup .maam", "QR / LAN", "WebDAV")
+    val tabs = listOf("Backup .maam", "WebDAV")
 
     var passphrase by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
@@ -823,43 +865,11 @@ fun CloudSyncSheetContent(
         }
 
         1 -> {
-            Surface(
-                onClick = {
-                    onNotify("Pemindai QR Android (dengan senter & pilih gambar galeri) siap digunakan")
-                },
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Icon(Icons.Default.QrCodeScanner, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Column {
-                        Text("Pindai QR Pairing Desktop ↔ HP", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            text = "Mendukung senter dan Android Photo Picker tanpa izin storage luas",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
-                        )
-                    }
-                }
-            }
-            OutlinedButton(
-                onClick = { onNotify("Kode QR pairing sesi lokal dibuat (berlaku 3 menit)") },
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("Tampilkan QR Perangkat Ini")
-            }
-        }
-
-        2 -> {
             OutlinedTextField(
                 value = config.webDavUrl,
                 onValueChange = { v -> onUpdateConfig { it.copy(webDavUrl = v) } },
-                label = { Text("URL WebDAV") },
+                label = { Text("URL Folder WebDAV") },
+                placeholder = { Text("https://cloud.example.com/remote.php/dav/files/user/muse-r/") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -870,39 +880,60 @@ fun CloudSyncSheetContent(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+            OutlinedTextField(
+                value = config.webDavPassword,
+                onValueChange = { v -> onUpdateConfig { it.copy(webDavPassword = v) } },
+                label = { Text("Password / App Token WebDAV") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = passphrase,
+                onValueChange = { passphrase = it },
+                label = { Text("Sandi Enkripsi Backup (.maam)") },
+                placeholder = { Text("Minimal 4 karakter untuk enkripsi/dekripsi") },
+                singleLine = true,
+                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Sinkron otomatis saat buka app", style = MaterialTheme.typography.bodyMedium)
-                    Text("Terakhir sinkron: ${config.lastSyncedLabel}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Status Sinkron WebDAV", style = MaterialTheme.typography.bodyMedium)
+                    Text(config.lastSyncedLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Switch(
-                    checked = config.autoSyncOnLaunch,
-                    onCheckedChange = { v -> onUpdateConfig { it.copy(autoSyncOnLaunch = v) } },
-                )
+                TextButton(
+                    onClick = onTestWebDav,
+                    enabled = !isProcessing && config.webDavUrl.isNotBlank(),
+                ) {
+                    Text("Uji Koneksi")
+                }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 Button(
                     onClick = {
-                        onUpdateConfig { it.copy(lastSyncedLabel = "Baru saja") }
-                        onNotify("Data terenkripsi diunggah ke WebDAV")
+                        isProcessing = true
+                        onUploadWebDav(passphrase) { isProcessing = false }
                     },
+                    enabled = !isProcessing && config.webDavUrl.isNotBlank() && passphrase.trim().length >= 4,
                     modifier = Modifier.weight(1f),
                 ) {
-                    Icon(Icons.Default.CloudUpload, contentDescription = null)
+                    Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                     Text(" Unggah")
                 }
                 OutlinedButton(
                     onClick = {
-                        onUpdateConfig { it.copy(lastSyncedLabel = "Baru saja") }
-                        onNotify("Konfigurasi terbaru ditarik dari WebDAV")
+                        isProcessing = true
+                        onDownloadWebDav(passphrase) { isProcessing = false }
                     },
+                    enabled = !isProcessing && config.webDavUrl.isNotBlank() && passphrase.trim().length >= 4,
                     modifier = Modifier.weight(1f),
                 ) {
-                    Icon(Icons.Default.Download, contentDescription = null)
+                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                     Text(" Tarik")
                 }
             }
